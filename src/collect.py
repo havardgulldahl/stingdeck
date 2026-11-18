@@ -34,6 +34,9 @@ TAIL = 0.1
 PI_SOUNDS = "/opt/deck/sounds"
 PI_SERVICE = "deck"
 
+PI_PROGRAM = "/opt/deck/deck.py"
+DECK_SOURCE = Path(__file__).resolve().parent / "deck.py"  # next to collect.py
+
 RESERVED_KEYS = 5  # song1, song2, timeout, shutdown, mute
 SCHEME = re.compile(r"^(song[12]|timeout|sting\d+)_\d+_.*\.wav$")
 
@@ -135,16 +138,33 @@ def write_faded(src, dst, fade_out):
     return abrupt
 
 
+def check_deck():
+    """Return the local deck.py if it exists and has no syntax errors, else None."""
+    if not DECK_SOURCE.is_file():
+        print(f"\n{DECK_SOURCE} not found, so only the sounds will be copied.")
+        return None
+    try:
+        compile(DECK_SOURCE.read_bytes(), str(DECK_SOURCE), "exec")
+    except (SyntaxError, ValueError) as e:
+        print(f"\n{DECK_SOURCE.name} has a syntax error ({e}),")
+        print("so only the sounds will be copied.")
+        return None
+    return DECK_SOURCE
+
+
 def offer_sync(output, target):
-    """Ask whether to rsync the output folder to the Pi and restart the deck."""
+    """Ask whether to copy the sounds and deck.py to the Pi and restart the deck."""
     if not sys.stdin.isatty():
         return
     if not shutil.which("rsync") or not shutil.which("ssh"):
         print("\nrsync or ssh not found on this computer, so copy the files by hand.")
         return
 
-    print(f"\nCopying replaces the deck sounds in {PI_SOUNDS} and restarts the deck,")
-    print("which stops any sound that is playing.")
+    deck = check_deck()
+    print(f"\nCopying replaces the deck sounds in {PI_SOUNDS},")
+    if deck:
+        print(f"installs {deck.name} as {PI_PROGRAM},")
+    print("and restarts the deck, which stops any sound that is playing.")
     if target:
         if input(f"Copy to {target} now? [y/N] ").strip().lower() not in ("y", "yes"):
             return
@@ -153,21 +173,29 @@ def offer_sync(output, target):
         if not target:
             return
 
-    rsync = [
+    sounds = [
         "rsync", "-rcv", "--delete",
         "--include=song[12]_*.wav", "--include=timeout_*.wav",
         "--include=sting*_*.wav", "--exclude=*",
         f"{output}/", f"{target}:{PI_SOUNDS}/",
     ]
-    if subprocess.run(rsync).returncode != 0:
+    if subprocess.run(sounds).returncode != 0:
         print("rsync failed, the deck was not restarted.")
         return
+
+    if deck:
+        program = ["rsync", "-cv", str(deck), f"{target}:{PI_PROGRAM}"]
+        if subprocess.run(program).returncode != 0:
+            print(f"Sounds copied, but {deck.name} could not be installed.")
+            print("The deck was not restarted.")
+            return
+
+    done = "Sounds copied" + (f", {deck.name} installed" if deck else "")
     restart = ["ssh", "-t", target, "sudo", "systemctl", "restart", PI_SERVICE]
     if subprocess.run(restart).returncode != 0:
-        print("Files copied, but the restart failed. Restart the deck by hand.")
+        print(f"{done}, but the restart failed. Restart the deck by hand.")
     else:
-        print("Files copied and deck restarted.")
-
+        print(f"{done} and deck restarted.")
 
 def slug(name):
     text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()

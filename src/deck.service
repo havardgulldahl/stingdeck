@@ -1,0 +1,15 @@
+# /etc/systemd/system/deck.service
+[Unit]
+Description=Stream Deck sound player
+After=sound.target
+
+[Service]
+User=dietpi
+WorkingDirectory=/opt/deck
+ExecStart=/opt/deck/venv/bin/python -u /opt/deck/deck.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+
