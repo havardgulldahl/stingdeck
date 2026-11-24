@@ -309,10 +309,21 @@ def main():
         try:
             from gpiozero import Button
 
-            panic_button = Button(PANIC_PIN, bounce_time=0.05)
-            panic_button.when_pressed = panic
+            panic_button = Button(
+                PANIC_PIN,
+                pull_up=True,
+                bounce_time=0.05,
+            )
+
+            # Use the same hold-to-shutdown action as the deck key.
+            panic_button.when_pressed = lambda: hold_shutdown(True)
+            panic_button.when_released = lambda: hold_shutdown(False)
+
         except Exception as exc:
-            print(f"GPIO panic button not available: {exc}", flush=True)
+            print(
+                f"GPIO shutdown button not available: {exc}",
+                flush=True,
+            )
 
         print("Deck ready.", flush=True)
 
