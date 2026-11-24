@@ -8,33 +8,31 @@ import time
 import wave
 from pathlib import Path
 
-from PIL import ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 from StreamDeck.DeviceManager import DeviceManager
 from StreamDeck.ImageHelpers import PILHelper
 from StreamDeck.Transport.Transport import TransportError
 
 
 SOUNDS = Path("/opt/deck/sounds")
-SCHEME = re.compile(r"^(song[12]|timeout|sting\d+)_(\d+)_(.*)\.wav$")
+ICONS = Path("/opt/deck/icons")
 
-SHUTDOWN_PIN = 27
-SHUTDOWN_HOLD = 3  # seconds
-UNDO_WINDOW = 3    # STOP this soon after a start re-cues the track
-MUTE_GUARD = 1.0   # ignore repeat presses this soon after muting
+SCHEME = re.compile(r"^(song[12]|timeout|sting\d+)_(\d+)_(.+)\.wav$")
+CONTROLS = ("stop", "shutdown", "mute")
 
-# The main loop checks playback five times a second, but sends a STOP
-# image only when its displayed value changes.
-CLOCK_CHECK = 0.2
+SHUTDOWN_PIN = 27             # BCM numbering
+SHUTDOWN_HOLD = 3             # seconds, for both shutdown buttons
+USE_GPIO_SHUTDOWN = True      # False if you only use the on-deck button
+UNDO_WINDOW = 3               # early STOP re-cues the interrupted track
+MUTE_GUARD = 1.0              # suppress an accidental second mute press
+CLOCK_CHECK = 0.2             # repaint STOP only if its label changes
 
 MIXER_CARD = "IQaudIODAC"
 MIXER_SWITCH = "name='Digital Playback Switch'"
 
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-FONT_SIZE = 12  # pixels on a 72-pixel key; scaled up on larger decks
+FONT_SIZE = 12
 MARGIN = 4
-
-# Final three keys, in this order.
-CONTROLS = ("stop", "shutdown", "mute")
 
 COLOURS = {
     "song": "#006633",
@@ -42,42 +40,43 @@ COLOURS = {
     "sting": "#222222",
     "stop": "#4B0082",
     "shutdown": "#330000",
-    "mute": "#990000",
-    "muted": "#FF0000",
+    "mute": "#39E75F",        # sound live
+    "muted": "#FF0000",       # sound muted
     "blank": "black",
 }
 
-stopping = threading.Event()
 deck = None
 keys = {}
+control_images = {}
 font = None
 clock_font = None
+caption_font = None
 stop_key = None
 
 muted = False
 muted_at = float("-inf")
-
 player = None
-player_deadline = None  # monotonic time, or None if duration is unknown
-last_played = None      # (key, track index, monotonic start time)
+player_deadline = None
+last_played = None            # (key, index, monotonic start time)
 
 shutdown_button = None
 hold_timers = {}
-
+stopping = threading.Event()
+shutdown_pending = threading.Event()
 player_lock = threading.Lock()
-output_lock = threading.Lock()
 hold_lock = threading.Lock()
 shutdown_lock = threading.Lock()
 
 
+# ---------- Sound files and key layout ----------
+
 def wav_duration(path):
-    """Read the WAV header only. An unknown duration needn't block playback."""
     try:
         with wave.open(str(path), "rb") as wav:
             rate = wav.getframerate()
-            if rate > 0:
-                return wav.getnframes() / rate
-            raise ValueError("invalid sample rate")
+            if rate <= 0:
+                raise ValueError("invalid sample rate")
+            return wav.getnframes() / rate
     except (OSError, EOFError, ValueError, wave.Error) as exc:
         print(f"no duration for {path.name}: {exc}", flush=True)
         return None
@@ -85,11 +84,11 @@ def wav_duration(path):
 
 def load_groups():
     groups = {}
-
-    for path in SOUNDS.glob("*.wav"):
-        match = SCHEME.match(path.name)
+    for path in sorted(SOUNDS.glob("*.wav")):
+        match = SCHEME.fullmatch(path.name)
         if not match:
-            print("ignoring", path.name, flush=True)
+            print(f"skipping {path.name}: expected a name like "
+                  "sting01_01_title.wav", flush=True)
             continue
 
         group, number, title = match.groups()
@@ -103,48 +102,47 @@ def load_groups():
 
     for tracks in groups.values():
         tracks.sort(key=lambda t: (t["number"], t["path"].name))
-
     return groups
 
 
 def build_keys(count):
     if count < len(CONTROLS):
-        raise ValueError(f"At least {len(CONTROLS)} keys are required")
+        raise ValueError("not enough keys for the controls")
 
     groups = load_groups()
     names = ["song1", "song2", "timeout"]
     names += sorted(
         (name for name in groups if name.startswith("sting")),
-        key=lambda name: int(name[len("sting"):]),
+        key=lambda name: int(name[5:]),
     )
 
-    sound_slots = count - len(CONTROLS)
+    slots = count - len(CONTROLS)
     layout = {}
-
-    for key, name in enumerate(names[:sound_slots]):
+    for key, name in enumerate(names[:slots]):
         layout[key] = {
             "kind": name.rstrip("0123456789"),
-            "name": name,  # retained for logs, not drawn as a header
+            "name": name,
             "tracks": groups.get(name, []),
             "next": 0,
         }
 
-    for name in names[sound_slots:]:
-        print("no key left for", name, flush=True)
+    for name in names[slots:]:
+        print(f"not assigned: {name} ({len(groups.get(name, []))} tracks); "
+              f"all {slots} sound keys are allocated", flush=True)
 
     for offset, kind in enumerate(CONTROLS):
-        layout[sound_slots + offset] = {"kind": kind}
-
+        layout[slots + offset] = {"kind": kind}
     return layout
 
+
+# ---------- Rendering ----------
 
 def load_font(base_size):
     width = deck.key_image_format()["size"][0]
     size = max(base_size, width * base_size // 72)
     try:
         return ImageFont.truetype(FONT_PATH, size)
-    except OSError as exc:
-        print(f"using built-in font ({FONT_PATH}: {exc})", flush=True)
+    except OSError:
         return ImageFont.load_default()
 
 
@@ -154,155 +152,169 @@ def clock_text(seconds):
 
 
 def duration_text(duration):
-    if duration is None:
-        return "?:??"
-    return clock_text(math.ceil(duration))
+    return "?:??" if duration is None else clock_text(math.ceil(duration))
+
+
+def build_control_images():
+    """Composite PNGs onto solid key colours, then cache deck-native bytes."""
+    result = {}
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+
+    for state in ("shutdown", "mute", "muted"):
+        image = PILHelper.create_key_image(deck, background=COLOURS[state])
+        width, height = image.size
+        caption = f"HOLD {SHUTDOWN_HOLD}s" if state == "shutdown" else ""
+        caption_area = height // 4 if caption else 0
+        artwork_height = height - caption_area
+        path = ICONS / f"{state}.png"
+
+        try:
+            with Image.open(path) as source:
+                icon = source.convert("RGBA")
+
+            # Crop transparent padding before sizing. This works for both
+            # the small Lucide originals and the padded 72x72 exports.
+            alpha_box = icon.getchannel("A").getbbox()
+            if alpha_box is None:
+                raise ValueError("image is fully transparent")
+            icon = icon.crop(alpha_box)
+
+            # Preserve aspect ratio and leave breathing room on the key.
+            scale = min(
+                (width * 2 / 3) / icon.width,
+                (artwork_height - 2 * MARGIN) / icon.height,
+            )
+            size = (
+                max(1, round(icon.width * scale)),
+                max(1, round(icon.height * scale)),
+            )
+            icon = icon.resize(size, resampling)
+            pos = ((width - icon.width) // 2,
+                   (artwork_height - icon.height) // 2)
+            image.paste(icon, pos, icon.getchannel("A"))
+        except (OSError, ValueError) as exc:
+            print(f"cannot use {path}: {exc}; using text", flush=True)
+            label = {
+                "shutdown": "SHUT\nDOWN",
+                "mute": "MUTE",
+                "muted": "MUTED",
+            }[state]
+            ImageDraw.Draw(image).multiline_text(
+                (width // 2, artwork_height // 2), label,
+                font=font, fill="white", anchor="mm", align="center",
+            )
+
+        if caption:
+            ImageDraw.Draw(image).text(
+                (width // 2, height - MARGIN), caption,
+                font=caption_font, fill="white", anchor="mb",
+            )
+
+        result[state] = PILHelper.to_native_key_format(deck, image)
+    return result
+
+
+def send_native(key, data):
+    with deck:
+        deck.set_key_image(key, data)
+
+
+def send_image(key, image):
+    send_native(key, PILHelper.to_native_key_format(deck, image))
 
 
 def wrap_title(measure, title, max_width, max_lines):
-    """Wrap by pixel width; split a long word rather than losing its start."""
     lines = []
     line = ""
-
     for word in title.split():
         candidate = f"{line} {word}".strip()
         if measure(candidate) <= max_width:
             line = candidate
             continue
-
         if line:
             lines.append(line)
-
         while len(word) > 1 and measure(word) > max_width:
             cut = len(word) - 1
             while cut > 1 and measure(word[:cut]) > max_width:
                 cut -= 1
             lines.append(word[:cut])
             word = word[cut:]
-
         line = word
-
     if line:
         lines.append(line)
-
     return lines[:max_lines]
 
 
-def send_image(key, image):
-    native = PILHelper.to_native_key_format(deck, image)
-    with deck:
-        deck.set_key_image(key, native)
-
-
-def draw(key):
-    """Draw a sound, mute, shutdown or blank key. STOP has its own renderer."""
-    k = keys.get(key, {"kind": "blank"})
-    kind = k["kind"]
-    state = "muted" if kind == "mute" and muted else kind
-
-    image = PILHelper.create_key_image(deck, background=COLOURS[state])
-    pen = ImageDraw.Draw(image)
-
-    if kind == "blank":
-        pass
-
-    elif kind in ("mute", "shutdown"):
-        if kind == "mute":
-            text = "MUTED\ntap to\nunmute" if muted else "MUTE"
-        else:
-            text = f"SHUT\nDOWN\n(hold {SHUTDOWN_HOLD} s)"
-
-        pen.multiline_text(
-            (MARGIN, MARGIN), text, font=font, fill="white", spacing=2
-        )
-
-    else:
-        # No SONG or STING header. Only TIMEOUT keeps its name.
-        lines = ["TIMEOUT"] if kind == "timeout" else []
-
-        if not k["tracks"]:
-            lines.append("(empty)")
-        else:
-            index = k["next"]
-            track = k["tracks"][index]
-            lines.extend(
-                wrap_title(
-                    lambda s: pen.textlength(s, font=font),
-                    track["title"],
-                    image.width - 2 * MARGIN,
-                    max_lines=2 if kind == "timeout" else 3,
-                )
-            )
-
-            # Separate bottom corners: queue position left, duration right.
-            counter = f"{index + 1}/{len(k['tracks'])}"
-            duration = duration_text(track["duration"])
-            bottom = image.height - MARGIN
-
-            # On an unusually large playlist, prioritise the duration
-            # instead of letting the counter overlap it.
-            space = image.width - 2 * MARGIN
-            if pen.textlength(counter + " " + duration, font=font) <= space:
-                pen.text(
-                    (MARGIN, bottom), counter, font=font,
-                    fill="white", anchor="lb",
-                )
-            pen.text(
-                (image.width - MARGIN, bottom), duration, font=font,
-                fill="white", anchor="rb",
-            )
-
-        pen.multiline_text(
-            (MARGIN, MARGIN), "\n".join(lines),
-            font=font, fill="white", spacing=2,
-        )
-
-    send_image(key, image)
-
-
-def draw_kind(kind):
-    for key, k in keys.items():
-        if k["kind"] == kind:
-            draw(key)
-
-
 def draw_stop(label):
-    """Keep STOP recognisable, even when it is acting as the clock."""
     image = PILHelper.create_key_image(deck, background=COLOURS["stop"])
     pen = ImageDraw.Draw(image)
     width, height = image.size
     centre = width // 2
-
-    # Draw the stop square directly; no bitmap or symbol font required.
     side = height // (3 if label is None else 4)
     top = height // 8
     left = centre - side // 2
-    pen.rectangle(
-        (left, top, left + side - 1, top + side - 1),
-        fill="white",
-    )
-
-    pen.text(
-        (centre, top + side + 3), "STOP",
-        font=font, fill="white", anchor="mt",
-    )
+    pen.rectangle((left, top, left + side - 1, top + side - 1), fill="white")
+    pen.text((centre, top + side + 3), "STOP",
+             font=font, fill="white", anchor="mt")
 
     if label is not None:
         chosen = clock_font
         if pen.textlength(label, font=chosen) > width - 2 * MARGIN:
             chosen = font
-        pen.text(
-            (centre, height - MARGIN), label,
-            font=chosen, fill="white", anchor="mb",
-        )
-
+        pen.text((centre, height - MARGIN), label,
+                 font=chosen, fill="white", anchor="mb")
     send_image(stop_key, image)
 
 
-def play(wav=None, duration=None):
-    """Stop the old player, then optionally start a new one."""
-    global player, player_deadline
+def draw(key):
+    k = keys.get(key, {"kind": "blank"})
+    kind = k["kind"]
 
+    if kind in ("mute", "shutdown"):
+        state = "muted" if kind == "mute" and muted else kind
+        send_native(key, control_images[state])
+        return
+
+    if kind == "stop":
+        draw_stop(playback_label())
+        return
+
+    image = PILHelper.create_key_image(deck, background=COLOURS[kind])
+    if kind == "blank":
+        send_image(key, image)
+        return
+
+    pen = ImageDraw.Draw(image)
+    lines = ["TIMEOUT"] if kind == "timeout" else []
+    if not k["tracks"]:
+        lines.append("(empty)")
+    else:
+        index = k["next"]
+        track = k["tracks"][index]
+        space = image.width - 2 * MARGIN
+        lines.extend(wrap_title(
+            lambda s: pen.textlength(s, font=font),
+            track["title"], space, 2 if kind == "timeout" else 3,
+        ))
+        counter = f"{index + 1}/{len(k['tracks'])}"
+        duration = duration_text(track["duration"])
+        bottom = image.height - MARGIN
+        if pen.textlength(counter + " " + duration, font=font) <= space:
+            pen.text((MARGIN, bottom), counter,
+                     font=font, fill="white", anchor="lb")
+        pen.text((image.width - MARGIN, bottom), duration,
+                 font=font, fill="white", anchor="rb")
+
+    pen.multiline_text((MARGIN, MARGIN), "\n".join(lines),
+                       font=font, fill="white", spacing=2)
+    send_image(key, image)
+
+
+# ---------- Playback and DAC ----------
+
+def play(wav=None, duration=None):
+    """Stop the current aplay process, then optionally start another."""
+    global player, player_deadline
     with player_lock:
         if player is not None:
             if player.poll() is None:
@@ -311,20 +323,15 @@ def play(wav=None, duration=None):
                     player.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     player.kill()
-                    player.wait(timeout=1.0)
-            else:
-                player.wait()
-
+                    player.wait()
             player = None
-
         player_deadline = None
 
-        if wav is None or stopping.is_set():
+        if wav is None or stopping.is_set() or shutdown_pending.is_set():
             return None
 
         player = subprocess.Popen(
-            ["aplay", "-q", str(wav)],
-            stdin=subprocess.DEVNULL,
+            ["aplay", "-q", str(wav)], stdin=subprocess.DEVNULL,
         )
         started = time.monotonic()
         if duration is not None:
@@ -333,147 +340,108 @@ def play(wav=None, duration=None):
 
 
 def playback_label():
-    """Return None for idle, or the text to show below STOP."""
     with player_lock:
         if player is None or player.poll() is not None:
             return None
-
         if player_deadline is None:
             return "--:--"
-
-        # This is a duration estimate, not a reading from the DAC.
-        # Don't show zero while aplay is still finishing the track.
-        remaining = max(1, math.ceil(player_deadline - time.monotonic()))
-        return clock_text(remaining)
-
-
-def is_playing():
-    with player_lock:
-        return player is not None and player.poll() is None
+        seconds = max(1, math.ceil(player_deadline - time.monotonic()))
+        return clock_text(seconds)
 
 
 def amixer(*args):
-    with output_lock:
-        try:
-            result = subprocess.run(
-                ["amixer", "-c", MIXER_CARD, *args],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=1.0,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            print(f"amixer failed: {exc}", flush=True)
-            return None
-
-    if result.returncode != 0:
-        print(f"amixer failed: {result.stderr.strip()}", flush=True)
+    try:
+        result = subprocess.run(
+            ["amixer", "-c", MIXER_CARD, *args],
+            stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=1.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"amixer failed: {exc}", flush=True)
         return None
 
+    if result.returncode:
+        print(f"amixer failed: {result.stderr.strip()}", flush=True)
+        return None
     return result.stdout
-
-
-def set_output_muted(value):
-    state = "off,off" if value else "on,on"
-    if amixer("-q", "cset", MIXER_SWITCH, state) is None:
-        return False
-
-    print("DAC muted" if value else "DAC unmuted", flush=True)
-    return True
 
 
 def read_output_muted():
     output = amixer("cget", MIXER_SWITCH)
     match = re.search(r"^\s*:\s*values=(\S+)", output or "", re.MULTILINE)
-
     if not match:
         print("could not read DAC mute state; assuming unmuted", flush=True)
         return False
-
     return all(value == "off" for value in match[1].split(","))
 
 
-def panic():
-    global muted, muted_at
+def toggle_mute(key):
+    global muted, muted_at, last_played
+    if muted and time.monotonic() - muted_at < MUTE_GUARD:
+        print("ignoring repeat press on MUTE", flush=True)
+        return
 
-    if set_output_muted(True):
-        muted = True
-        muted_at = time.monotonic()
+    want_mute = not muted
+    switch = "off,off" if want_mute else "on,on"
+    if amixer("-q", "cset", MIXER_SWITCH, switch) is not None:
+        muted = want_mute
+        if muted:
+            muted_at = time.monotonic()
+        print("DAC muted" if muted else "DAC unmuted", flush=True)
     else:
-        print("WARNING: output mute failed; audio may still be audible",
+        print("DAC switch change failed; leaving displayed state unchanged",
               flush=True)
 
-    # Stop the deck track so it won't resume when unmuted.
-    try:
+    # A mute press still stops the track if the hardware switch fails.
+    if want_mute:
+        last_played = None
         play()
-    finally:
-        draw_kind("mute")
-
-
-def unmute_output():
-    global muted
-
-    if not stopping.is_set() and set_output_muted(False):
-        muted = False
-        draw_kind("mute")
-
-
-def toggle_mute():
-    if not muted:
-        panic()
-    elif time.monotonic() - muted_at >= MUTE_GUARD:
-        unmute_output()
-    else:
-        print("ignoring repeat press on MUTE", flush=True)
+    draw(key)
 
 
 def stop_playback():
-    """Stop the track. If it had only just started, cue it again."""
     global last_played
-
     pressed_at = time.monotonic()
     recent, last_played = last_played, None
-    was_playing = is_playing()
+    with player_lock:
+        was_playing = player is not None and player.poll() is None
     play()
+    if recent and was_playing:
+        key, index, started = recent
+        if pressed_at - started <= UNDO_WINDOW:
+            keys[key]["next"] = index
+            draw(key)
+            print("re-cued", keys[key]["tracks"][index]["path"].name,
+                  flush=True)
 
-    if not (recent and was_playing):
-        return
 
-    key, index, started = recent
-    if pressed_at - started <= UNDO_WINDOW:
-        keys[key]["next"] = index
-        draw(key)
-        track = keys[key]["tracks"][index]
-        print("re-cued", track["path"].name, flush=True)
-
+# ---------- Shutdown and input ----------
 
 def shutdown():
-    if stopping.is_set() or not shutdown_lock.acquire(blocking=False):
+    if not shutdown_lock.acquire(blocking=False):
         return
-
     try:
+        if stopping.is_set() or shutdown_pending.is_set():
+            return
+        shutdown_pending.set()
         print("shutting down", flush=True)
-
         try:
             play()
+            result = subprocess.run(["sudo", "-n", "poweroff"])
+            if result.returncode:
+                print("poweroff refused; check sudo rights", flush=True)
+                shutdown_pending.clear()
+                return
         except Exception as exc:
-            print(f"could not stop playback: {exc}", flush=True)
-
-        try:
-            refused = subprocess.run(["sudo", "-n", "poweroff"]).returncode
-        except OSError as exc:
-            print(f"poweroff failed: {exc}", flush=True)
-            return
-
-        if refused:
-            print("poweroff was refused (check sudo rights)", flush=True)
+            print(f"shutdown failed: {exc}", flush=True)
+            shutdown_pending.clear()
             return
 
         try:
             with deck:
                 deck.set_brightness(0)
         except Exception:
-            pass  # Cleanup may already have closed the deck.
+            pass
     finally:
         shutdown_lock.release()
 
@@ -483,7 +451,6 @@ def hold_shutdown(source, pressed):
         timer = hold_timers.pop(source, None)
         if timer is not None:
             timer.cancel()
-
         if pressed and not stopping.is_set():
             timer = threading.Timer(SHUTDOWN_HOLD, shutdown)
             timer.daemon = True
@@ -493,34 +460,26 @@ def hold_shutdown(source, pressed):
 
 def handle_key(key, pressed):
     global last_played
-
-    if stopping.is_set():
+    if stopping.is_set() or shutdown_pending.is_set():
         return
-
     k = keys.get(key)
     if k is None:
         return
 
     kind = k["kind"]
-
     if kind == "shutdown":
         hold_shutdown("deck", pressed)
         return
-
     if not pressed:
         return
-
     if kind == "mute":
-        toggle_mute()
+        toggle_mute(key)
         return
-
     if kind == "stop":
         stop_playback()
         return
-
     if not k["tracks"]:
         return
-
     if muted:
         print("output is muted; ignoring", k["name"].upper(), flush=True)
         return
@@ -528,14 +487,11 @@ def handle_key(key, pressed):
     index = k["next"]
     track = k["tracks"][index]
     print("playing", track["path"].name, flush=True)
-
     started = play(track["path"], track["duration"])
-    if started is None:
-        return
-
-    last_played = (key, index, started)
-    k["next"] = (index + 1) % len(k["tracks"])
-    draw(key)
+    if started is not None:
+        last_played = (key, index, started)
+        k["next"] = (index + 1) % len(k["tracks"])
+        draw(key)
 
 
 def on_key(_deck, key, pressed):
@@ -547,7 +503,23 @@ def on_key(_deck, key, pressed):
         print(f"key {key} failed: {exc!r}", flush=True)
 
 
-def request_stop(signum, frame):
+def setup_gpio():
+    global shutdown_button
+    if not USE_GPIO_SHUTDOWN:
+        return
+    try:
+        from gpiozero import Button
+        shutdown_button = Button(SHUTDOWN_PIN, pull_up=True, bounce_time=0.05)
+        shutdown_button.when_pressed = lambda: hold_shutdown("gpio", True)
+        shutdown_button.when_released = lambda: hold_shutdown("gpio", False)
+    except Exception as exc:
+        print(f"physical GPIO shutdown button unavailable: {exc}; "
+              "on-deck shutdown still works", flush=True)
+
+
+# ---------- Startup and cleanup ----------
+
+def request_stop(_signum, _frame):
     stopping.set()
 
 
@@ -559,23 +531,20 @@ def clear_deck():
 
 def cleanup():
     stopping.set()
-
     with hold_lock:
         for timer in hold_timers.values():
             timer.cancel()
         hold_timers.clear()
 
     actions = []
-
     if shutdown_button is not None:
         actions.append(("GPIO button", shutdown_button.close))
-
     actions.append(("audio player", play))
-
     if deck is not None:
-        actions.append(("Stream Deck display", clear_deck))
-        actions.append(("Stream Deck", deck.close))
-
+        actions.extend([
+            ("display", clear_deck),
+            ("deck", deck.close),
+        ])
     for name, action in actions:
         try:
             action()
@@ -584,15 +553,15 @@ def cleanup():
 
 
 def main():
-    global deck, font, clock_font, keys, stop_key, muted, shutdown_button
+    global deck, keys, font, clock_font, caption_font
+    global control_images, stop_key, muted
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-
     try:
         decks = DeviceManager().enumerate()
         if not decks:
-            print("No Stream Deck found; service will retry.", flush=True)
+            print("no Stream Deck found", flush=True)
             return 1
 
         deck = decks[0]
@@ -602,55 +571,34 @@ def main():
 
         font = load_font(FONT_SIZE)
         clock_font = load_font(21)
+        caption_font = load_font(11)
+        keys = build_keys(deck.key_count())
+        stop_key = next(i for i, k in keys.items() if k["kind"] == "stop")
+        control_images = build_control_images()
 
-        # Read, don't change, the DAC switch on a service restart.
+        # Respect the existing DAC switch state on a service restart.
         muted = read_output_muted()
         if muted:
-            print("DAC is muted at start-up; press MUTED to restore audio",
+            print("DAC is muted at startup; tap the red speaker to unmute",
                   flush=True)
 
-        keys = build_keys(deck.key_count())
-        stop_key = next(key for key, k in keys.items() if k["kind"] == "stop")
+        for key in range(deck.key_count()):
+            draw(key)
 
         shown_label = None
-        for key in range(deck.key_count()):
-            if key == stop_key:
-                draw_stop(shown_label)
-            else:
-                draw(key)
-
         deck.set_key_callback(on_key)
-
-        try:
-            from gpiozero import Button
-
-            shutdown_button = Button(
-                SHUTDOWN_PIN,
-                pull_up=True,
-                bounce_time=0.05,
-            )
-            shutdown_button.when_pressed = lambda: hold_shutdown("gpio", True)
-            shutdown_button.when_released = lambda: hold_shutdown("gpio", False)
-        except Exception as exc:
-            print(f"GPIO shutdown button not available: {exc}", flush=True)
-
+        setup_gpio()
         print("Deck ready.", flush=True)
 
-        # Only this thread paints STOP. No per-track timer can overwrite
-        # the clock for a newly started track.
         while not stopping.wait(CLOCK_CHECK):
             if not deck.read_thread.is_alive():
-                print("Stream Deck reader stopped; service will retry.",
-                      flush=True)
+                print("Stream Deck reader stopped", flush=True)
                 return 1
-
             label = playback_label()
             if label != shown_label:
                 draw_stop(label)
                 shown_label = label
-
         return 0
-
     finally:
         cleanup()
 
