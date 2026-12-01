@@ -1,2 +1,5 @@
 source/
 output/
+__pycache__
+ubuntu-deb
+.venv

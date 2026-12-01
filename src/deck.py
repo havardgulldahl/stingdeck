@@ -13,7 +13,6 @@ from StreamDeck.DeviceManager import DeviceManager
 from StreamDeck.ImageHelpers import PILHelper
 from StreamDeck.Transport.Transport import TransportError
 
-
 SOUNDS = Path("/opt/deck/sounds")
 ICONS = Path("/opt/deck/icons")
 
@@ -22,12 +21,14 @@ SCHEME = re.compile(r"^(song[12]|timeout|sting\d+)_(\d+)_(.+)\.wav$")
 SHUTDOWN_PIN = 27             # BCM numbering
 SHUTDOWN_HOLD = 3             # seconds, for both shutdown buttons
 USE_GPIO_SHUTDOWN = True      # False if you only use the on-deck button
+LED_PIN = 17                  # BCM numbering - physical pin 11
+status_led = None
 UNDO_WINDOW = 3               # early STOP re-cues the interrupted track
 MUTE_GUARD = 1.0              # suppress an accidental second mute press
 CLOCK_CHECK = 0.2             # repaint STOP only if its label changes
 
-MIXER_CARD = "IQaudIODAC"
-MIXER_SWITCH = "name='Digital Playback Switch'"
+MIXER_CARD = "IQaudIODAC"     # Set this to match your system - check `aplay -l`
+MIXER_SWITCH = "name='Digital Playback Switch'"     # this too.
 
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FONT_SIZE = 12
@@ -188,8 +189,8 @@ def build_control_images():
         width, height = image.size
         caption = f"HOLD {SHUTDOWN_HOLD}s" if state == "shutdown" else ""
         caption_area = height // 4 if caption else 0
-        artwork_height = height - caption_area
-        path = ICONS / f"{state}.png"
+        artwork_height = height - caption_area    # Set this to match your system
+        path = ICONS / f"{state}.png"   # this too.
 
         try:
             with Image.open(path) as source:
@@ -447,6 +448,8 @@ def shutdown():
         if stopping.is_set() or shutdown_pending.is_set():
             return
         shutdown_pending.set()
+        if status_led is not None:
+            status_led.blink(on_time=0.2, off_time=0.2)
         print("shutting down", flush=True)
         try:
             play()
@@ -526,7 +529,7 @@ def on_key(_deck, key, pressed):
         print(f"key {key} failed: {exc!r}", flush=True)
 
 
-def setup_gpio():
+def setup_gpio_shutdown():
     global shutdown_button
     if not USE_GPIO_SHUTDOWN:
         return
@@ -539,6 +542,14 @@ def setup_gpio():
         print(f"physical GPIO shutdown button unavailable: {exc}; "
               "on-deck shutdown still works", flush=True)
 
+
+def setup_gpio_led():
+    global status_led
+    try:
+        from gpiozero import LED
+        status_led = LED(LED_PIN)
+    except Exception as exc:
+        print(f"Status LED unavailable: {exc}", flush=True)
 
 # ---------- Startup and cleanup ----------
 
@@ -562,6 +573,9 @@ def cleanup():
     actions = []
     if shutdown_button is not None:
         actions.append(("GPIO button", shutdown_button.close))
+    if status_led is not None:
+        actions.append(("status LED", status_led.off))
+        actions.append(("status LED close", status_led.close))
     actions.append(("audio player", play))
     if deck is not None:
         actions.extend([
@@ -610,7 +624,10 @@ def main():
 
         shown_label = None
         deck.set_key_callback(on_key)
-        setup_gpio()
+        setup_gpio_shutdown()
+        setup_gpio_led()
+        if status_led is not None:
+            status_led.on()
         print("Deck ready.", flush=True)
 
         while not stopping.wait(CLOCK_CHECK):
