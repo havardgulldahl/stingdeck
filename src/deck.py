@@ -18,7 +18,6 @@ SOUNDS = Path("/opt/deck/sounds")
 ICONS = Path("/opt/deck/icons")
 
 SCHEME = re.compile(r"^(song[12]|timeout|sting\d+)_(\d+)_(.+)\.wav$")
-CONTROLS = ("stop", "shutdown", "mute")
 
 SHUTDOWN_PIN = 27             # BCM numbering
 SHUTDOWN_HOLD = 3             # seconds, for both shutdown buttons
@@ -105,20 +104,28 @@ def load_groups():
     return groups
 
 
+LEFT_KEYS = {
+    0: "song1",
+    5: "song2",
+    10: "timeout",
+}
+
+RIGHT_KEYS = {
+    4: "shutdown",
+    9: "stop",
+    14: "mute",
+}
+
+
 def build_keys(count):
-    if count < len(CONTROLS):
-        raise ValueError("not enough keys for the controls")
+    required = max(*LEFT_KEYS, *RIGHT_KEYS) + 1
+    if count < required:
+        raise ValueError(f"need at least {required} keys for this layout")
 
     groups = load_groups()
-    names = ["song1", "song2", "timeout"]
-    names += sorted(
-        (name for name in groups if name.startswith("sting")),
-        key=lambda name: int(name[5:]),
-    )
-
-    slots = count - len(CONTROLS)
     layout = {}
-    for key, name in enumerate(names[:slots]):
+
+    for key, name in LEFT_KEYS.items():
         layout[key] = {
             "kind": name.rstrip("0123456789"),
             "name": name,
@@ -126,13 +133,29 @@ def build_keys(count):
             "next": 0,
         }
 
-    for name in names[slots:]:
-        print(f"not assigned: {name} ({len(groups.get(name, []))} tracks); "
-              f"all {slots} sound keys are allocated", flush=True)
+    for key, kind in RIGHT_KEYS.items():
+        layout[key] = {"kind": kind}
 
-    for offset, kind in enumerate(CONTROLS):
-        layout[slots + offset] = {"kind": kind}
+    stings = sorted(
+        (name for name in groups if name.startswith("sting")),
+        key=lambda name: int(name[5:]),
+    )
+    sting_slots = [k for k in range(count) if k not in layout]
+
+    for key, name in zip(sting_slots, stings):
+        layout[key] = {
+            "kind": "sting",
+            "name": name,
+            "tracks": groups.get(name, []),
+            "next": 0,
+        }
+
+    for name in stings[len(sting_slots):]:
+        print(f"not assigned: {name} ({len(groups.get(name, []))} tracks); "
+              f"all {len(sting_slots)} sting keys are allocated", flush=True)
+
     return layout
+
 
 
 # ---------- Rendering ----------
