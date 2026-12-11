@@ -72,10 +72,13 @@ shutdown key works either way.
 
 ## Setup on the Pi
 
-1. Install `streamdeck`, `pillow` and `gpiozero` (plus a GPIO backend such as
-   `lgpio`), and libusb/hidapi. Install the Stream Deck udev rule
+1. DietPi ships Python 3.13. Install the GPIO libraries from apt
+   (`sudo apt install python3-gpiozero python3-lgpio libusb-1.0-0 libhidapi-libusb0`);
+   `lgpio` has no wheel for the Zero's ARMv6 and building it needs `swig`.
+   Install `streamdeck` and `pillow` into the venv. Install the Stream Deck udev rule
    (`60-python3-elgato-streamdeck.rules`).
-2. Copy `src/deck.py` to `/opt/deck/` and create a venv at `/opt/deck/venv`.
+2. Copy `src/deck.py` to `/opt/deck/` and create a venv at
+   `/opt/deck/venv` with `python3 -m venv --system-site-packages` so it sees the apt GPIO packages.
 3. Find your sound card with `aplay -l` and set `MIXER_CARD` / `MIXER_SWITCH`
    in `src/deck.py`.
 4. Allow passwordless poweroff for the service user, e.g.

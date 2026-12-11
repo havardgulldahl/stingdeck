@@ -3,12 +3,12 @@ name = "gudrundeck"
 version = "0.1.0"
 description = "Raspberry Pi sound player driven by an Elgato Stream Deck"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.13"
 dependencies = [
     "pillow",
     "streamdeck",
-    "gpiozero",
-    "lgpio",
+    "gpiozero; platform_machine == 'armv6l' or platform_machine == 'armv7l' or platform_machine == 'aarch64'",
+    "lgpio; platform_machine == 'armv6l' or platform_machine == 'armv7l' or platform_machine == 'aarch64'",
 ]
 
 [tool.uv]
