@@ -1,4 +1,4 @@
-# gudrundeck
+# Sting Deck
 
 A Raspberry Pi sound player (stings, timeout songs, full songs) driven by an
 Elgato Stream Deck, with an optional status LED.
@@ -148,8 +148,6 @@ Names on the Pi follow `<group>_<number>_<title>.wav`, e.g.
 
 ## Protecting the SD card
 
-The deck only reads from the SD card, so cut the remaining writes:
-
 1. **Journal in RAM** (the deck's own logs are the main writer):
 
    ```
@@ -159,15 +157,6 @@ The deck only reads from the SD card, so cut the remaining writes:
    ```
 
    Logs are then lost on reboot; `journalctl -u deck -b` still works until then.
-2. **`noatime` and a longer commit interval** in `/etc/fstab` for the root
-   filesystem, e.g. `defaults,noatime,commit=60`, plus RAM-backed `/tmp`
-   (`tmpfs /tmp tmpfs defaults,nosuid,size=32m 0 0`). DietPi already keeps
-   `/var/log` in RAM; check with `findmnt /var/log`.
-3. Optional: disable swap (`sudo dphys-swapfile swapoff && sudo systemctl
-   disable dphys-swapfile`, or `dietpi-config`) if the Pi has it enabled.
-
-A fully read-only root (overlay filesystem) is possible but then
-`collect.py`'s rsync fails until you remount the root read-write.
 
 ## Logs
 
