@@ -8,6 +8,23 @@ Elgato Stream Deck, with an optional status LED.
   length, applies fades, names them for the deck and rsyncs them to the Pi.
 - `src/deck.service` – systemd unit (installed under `/opt/deck`).
 
+## Audio board
+
+The deck uses a SupTronics X400 v2.0 audio HAT (RCA outputs, headphone jack,
+speaker terminals and volume knob) on the Pi's 40-pin header.
+
+Top (components side):
+
+![SupTronics X400 v2.0, top](assets/IMG-3630-01.jpeg)
+
+Bottom (header side):
+
+![SupTronics X400 v2.0, bottom](assets/IMG-1241-05.jpeg)
+
+Jumpers and switch (vendor drawing):
+
+![SupTronics X400 drawing](<assets/x400 drawing.png>)
+
 ## Wiring the status LED
 
 The LED is driven through [gpiozero](https://gpiozero.readthedocs.io/) on
@@ -111,12 +128,46 @@ uv run src/collect.py --pi dietpi@gudrundeck.lan
 ```
 
 Files are sorted by length (≤30 s sting, ≤90 s timeout song, longer full
-song), faded, written to `output/` and, if you confirm, rsynced to
+song), levelled, faded, written to `output/` and, if you confirm, rsynced to
 `/opt/deck/sounds` and the deck restarted. Options: `--source`, `--output`,
-`--keys` (default 15), `--pi`, `--no-fade`.
+`--keys` (default 15), `--pi`, `--no-fade`, `--no-normalize`, `--target-db`.
+
+**Loudness:** each file is gain-adjusted so its RMS level hits `--target-db`
+(default −18 dBFS), so quiet and loud sources sound alike on the deck. Peaks
+are kept below −1 dBFS (no clipping) and boosts are capped at +12 dB, so a
+very dynamic file may end up a little quieter than the target. The applied
+gain is printed per file. Done on your computer; the Pi does no extra work.
+
+**Checks:** besides format, truncation and silence, `collect.py` warns about
+identical files, files with the same title, clipped (distorted) sources and
+long silent lead-ins. It also lists skipped non-WAV files and notes song or
+timeout keys that would be empty.
 
 Names on the Pi follow `<group>_<number>_<title>.wav`, e.g.
 `sting01_01_title.wav`, `song1_01_title.wav`, `timeout_01_title.wav`.
+
+## Protecting the SD card
+
+The deck only reads from the SD card, so cut the remaining writes:
+
+1. **Journal in RAM** (the deck's own logs are the main writer):
+
+   ```
+   sudo mkdir -p /etc/systemd/journald.conf.d
+   sudo cp src/deck-journald.conf /etc/systemd/journald.conf.d/deck.conf
+   sudo systemctl restart systemd-journald
+   ```
+
+   Logs are then lost on reboot; `journalctl -u deck -b` still works until then.
+2. **`noatime` and a longer commit interval** in `/etc/fstab` for the root
+   filesystem, e.g. `defaults,noatime,commit=60`, plus RAM-backed `/tmp`
+   (`tmpfs /tmp tmpfs defaults,nosuid,size=32m 0 0`). DietPi already keeps
+   `/var/log` in RAM; check with `findmnt /var/log`.
+3. Optional: disable swap (`sudo dphys-swapfile swapoff && sudo systemctl
+   disable dphys-swapfile`, or `dietpi-config`) if the Pi has it enabled.
+
+A fully read-only root (overlay filesystem) is possible but then
+`collect.py`'s rsync fails until you remount the root read-write.
 
 ## Logs
 
