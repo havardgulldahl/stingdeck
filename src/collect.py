@@ -37,7 +37,7 @@ PI_SERVICE = "deck"
 PI_PROGRAM = "/opt/deck/deck.py"
 DECK_SOURCE = Path(__file__).resolve().parent / "deck.py"  # next to collect.py
 
-RESERVED_KEYS = 5  # song1, song2, timeout, shutdown, mute
+RESERVED_KEYS = 6  # song1, song2, timeout, shutdown, stop, mute
 SCHEME = re.compile(r"^(song[12]|timeout|sting\d+)_\d+_.*\.wav$")
 
 

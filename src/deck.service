@@ -6,7 +6,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=dietpi
-SupplementaryGroups=audio
+SupplementaryGroups=audio gpio plugdev
 WorkingDirectory=/opt/deck
 ExecStart=/opt/deck/venv/bin/python -u /opt/deck/deck.py
 

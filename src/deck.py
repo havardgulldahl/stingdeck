@@ -457,10 +457,14 @@ def shutdown():
             if result.returncode:
                 print("poweroff refused; check sudo rights", flush=True)
                 shutdown_pending.clear()
+                if status_led is not None:
+                    status_led.on()
                 return
         except Exception as exc:
             print(f"shutdown failed: {exc}", flush=True)
             shutdown_pending.clear()
+            if status_led is not None:
+                status_led.on()
             return
 
         try:
