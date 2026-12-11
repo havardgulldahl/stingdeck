@@ -18,9 +18,7 @@ ICONS = Path("/opt/deck/icons")
 
 SCHEME = re.compile(r"^(song[12]|timeout|sting\d+)_(\d+)_(.+)\.wav$")
 
-SHUTDOWN_PIN = 27             # BCM numbering
-SHUTDOWN_HOLD = 3             # seconds, for both shutdown buttons
-USE_GPIO_SHUTDOWN = True      # False if you only use the on-deck button
+SHUTDOWN_HOLD = 3             # seconds to hold the on-deck shutdown key
 LED_PIN = 17                  # BCM numbering - physical pin 11
 LED_SYSFS = Path("/sys/class/leds/deck-status")  # kernel LED, see README
 status_led = None
@@ -60,7 +58,6 @@ player = None
 player_deadline = None
 last_played = None            # (key, index, monotonic start time)
 
-shutdown_button = None
 hold_timers = {}
 stopping = threading.Event()
 shutdown_pending = threading.Event()
@@ -450,12 +447,17 @@ def shutdown():
             return
         shutdown_pending.set()
         if status_led is not None:
-            status_led.blink(on_time=0.2, off_time=0.2)
+            if hasattr(status_led, "kernel_blink"):
+                status_led.kernel_blink()
+            else:
+                status_led.blink(on_time=0.2, off_time=0.2)
         print("shutting down", flush=True)
         try:
             play()
             result = subprocess.run(["sudo", "-n", "poweroff"])
-            if result.returncode:
+            # systemd stopping this service kills the poweroff child too;
+            # that is the shutdown working, not a refusal.
+            if result.returncode and not stopping.is_set():
                 print("poweroff refused; check sudo rights", flush=True)
                 shutdown_pending.clear()
                 if status_led is not None:
@@ -463,6 +465,8 @@ def shutdown():
                 return
         except Exception as exc:
             print(f"shutdown failed: {exc}", flush=True)
+            if stopping.is_set():
+                return
             shutdown_pending.clear()
             if status_led is not None:
                 status_led.on()
@@ -534,20 +538,6 @@ def on_key(_deck, key, pressed):
         print(f"key {key} failed: {exc!r}", flush=True)
 
 
-def setup_gpio_shutdown():
-    global shutdown_button
-    if not USE_GPIO_SHUTDOWN:
-        return
-    try:
-        from gpiozero import Button
-        shutdown_button = Button(SHUTDOWN_PIN, pull_up=True, bounce_time=0.05)
-        shutdown_button.when_pressed = lambda: hold_shutdown("gpio", True)
-        shutdown_button.when_released = lambda: hold_shutdown("gpio", False)
-    except Exception as exc:
-        print(f"physical GPIO shutdown button unavailable: {exc}; "
-              "on-deck shutdown still works", flush=True)
-
-
 class KernelLed:
     """LED owned by the kernel (gpio-led overlay) so it stays lit until the
     Pi halts. A gpiozero pin is released when this process exits, which
@@ -556,31 +546,57 @@ class KernelLed:
     def __init__(self, path):
         self.path = path
         self.keeps_state = True
+        self._blinker = None
+        self._blink_stop = threading.Event()
         self._write("trigger", "none")  # fail early if not writable
 
     def _write(self, name, value):
         (self.path / name).write_text(str(value))
 
+    def _stop_blinking(self):
+        if self._blinker is not None:
+            self._blink_stop.set()
+            self._blinker.join()
+            self._blinker = None
+
     def on(self):
+        self._stop_blinking()
         self._write("trigger", "none")
         self._write("brightness", 1)
 
     def off(self):
+        self._stop_blinking()
         self._write("trigger", "none")
         self._write("brightness", 0)
 
     def blink(self, on_time, off_time):
+        """Blink from this process; stops when the process exits."""
+        self._stop_blinking()
+        self._write("trigger", "none")
+        stop = self._blink_stop = threading.Event()
+
+        def run():
+            lit = True
+            while True:
+                try:
+                    self._write("brightness", int(lit))
+                except OSError:
+                    return
+                if stop.wait(on_time if lit else off_time):
+                    return
+                lit = not lit
+
+        self._blinker = threading.Thread(target=run, daemon=True)
+        self._blinker.start()
+
+    def kernel_blink(self):
+        """Blink at the kernel's 500 ms default; survives this process.
+        The timer files are root-owned, so the rate can't be changed."""
+        self._stop_blinking()
         self._write("trigger", "timer")
-        # These files only appear once the timer trigger is set, so the udev
-        # rule cannot open them up; the kernel default is 500 ms on/off.
-        try:
-            self._write("delay_on", int(on_time * 1000))
-            self._write("delay_off", int(off_time * 1000))
-        except PermissionError:
-            pass
 
     def close(self):
-        pass
+        self._stop_blinking()
 
 
 def setup_gpio_led():
@@ -614,8 +630,6 @@ def cleanup():
         hold_timers.clear()
 
     actions = []
-    if shutdown_button is not None:
-        actions.append(("GPIO button", shutdown_button.close))
     if status_led is not None:
         # Leave a kernel LED blinking when powering off.
         if not (getattr(status_led, "keeps_state", False)
@@ -642,10 +656,22 @@ def main():
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     try:
+        setup_gpio_led()
+        if status_led is not None:
+            status_led.blink(on_time=0.5, off_time=0.5)
         decks = DeviceManager().enumerate()
         if not decks:
-            print("no Stream Deck found", flush=True)
-            return 1
+            print("no Stream Deck found; waiting for one", flush=True)
+            if status_led is not None:
+                status_led.blink(on_time=0.1, off_time=0.1)  # fast = failure
+            while not stopping.wait(2):
+                decks = DeviceManager().enumerate()
+                if decks:
+                    break
+            if not decks:
+                return 1
+            if status_led is not None:
+                status_led.blink(on_time=0.5, off_time=0.5)
 
         deck = decks[0]
         deck.open()
@@ -670,8 +696,6 @@ def main():
 
         shown_label = None
         deck.set_key_callback(on_key)
-        setup_gpio_shutdown()
-        setup_gpio_led()
         if status_led is not None:
             status_led.on()
         print("Deck ready.", flush=True)

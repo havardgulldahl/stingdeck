@@ -1,7 +1,7 @@
 # gudrundeck
 
 A Raspberry Pi sound player (stings, timeout songs, full songs) driven by an
-Elgato Stream Deck, with an optional status LED and physical shutdown button.
+Elgato Stream Deck, with an optional status LED.
 
 - `src/deck.py` – the program that runs on the Pi (service `deck`).
 - `src/collect.py` – runs on your computer: validates and sorts WAV files by
@@ -35,7 +35,7 @@ Relevant part of the 40-pin header (SD-card end up, pin 1 at top left):
  pin 7   GPIO4  ○ ○  TXD     pin 8
  pin 9   GND    ● ○  RXD     pin 10   ← LED cathode (GND)
  pin 11  GPIO17 ● ○  GPIO18  pin 12   ← LED anode via resistor
- pin 13  GPIO27 ● ○  GND     pin 14   ← shutdown button (optional)
+ pin 13  GPIO27 ○ ○  GND     pin 14
 ```
 
 Notes:
@@ -57,19 +57,6 @@ Notes:
 | Shutting down          | fast blink (0.2 s)  |
 | Service stopped        | off                 |
 
-## Wiring the shutdown button (optional)
-
-A momentary push button between **GPIO27 (pin 13)** and **GND** (pin 14).
-The internal pull-up is used, so no resistor is needed. Hold it for 3 seconds
-to shut the Pi down.
-
-```
-Pi pin 13 (GPIO27) ──[ button ]── Pi pin 14 (GND)
-```
-
-Set `USE_GPIO_SHUTDOWN = False` in `src/deck.py` to disable it; the on-deck
-shutdown key works either way.
-
 ### LED that stays lit until the Pi halts (recommended)
 
 A pin held by `gpiozero` is released when the service stops, which happens
@@ -80,7 +67,7 @@ kernel own the pin instead, and `deck.py` will use it automatically:
    reboot:
 
    ```
-   dtoverlay=gpio-led,gpio=17,label=deck-status
+   dtoverlay=gpio-led,gpio=17,label=deck-status,trigger=timer
    ```
 
 2. Let the `gpio` group control it:
@@ -89,6 +76,9 @@ kernel own the pin instead, and `deck.py` will use it automatically:
    sudo cp src/99-deck-led.rules /etc/udev/rules.d/
    sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=leds
    ```
+
+`trigger=timer` makes the LED blink from early in boot; `deck.py` takes over
+when it starts (blinking), and the LED goes solid once the deck is ready.
 
 Without the overlay it falls back to gpiozero (LED goes out early on shutdown).
 
