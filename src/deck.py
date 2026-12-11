@@ -22,6 +22,7 @@ SHUTDOWN_PIN = 27             # BCM numbering
 SHUTDOWN_HOLD = 3             # seconds, for both shutdown buttons
 USE_GPIO_SHUTDOWN = True      # False if you only use the on-deck button
 LED_PIN = 17                  # BCM numbering - physical pin 11
+LED_SYSFS = Path("/sys/class/leds/deck-status")  # kernel LED, see README
 status_led = None
 UNDO_WINDOW = 3               # early STOP re-cues the interrupted track
 MUTE_GUARD = 1.0              # suppress an accidental second mute press
@@ -547,9 +548,47 @@ def setup_gpio_shutdown():
               "on-deck shutdown still works", flush=True)
 
 
+class KernelLed:
+    """LED owned by the kernel (gpio-led overlay) so it stays lit until the
+    Pi halts. A gpiozero pin is released when this process exits, which
+    turns the LED off while the system is still shutting down."""
+
+    def __init__(self, path):
+        self.path = path
+        self.keeps_state = True
+        self._write("trigger", "none")  # fail early if not writable
+
+    def _write(self, name, value):
+        (self.path / name).write_text(str(value))
+
+    def on(self):
+        self._write("trigger", "none")
+        self._write("brightness", 1)
+
+    def off(self):
+        self._write("trigger", "none")
+        self._write("brightness", 0)
+
+    def blink(self, on_time, off_time):
+        self._write("trigger", "timer")
+        # These files only appear once the timer trigger is set, so the udev
+        # rule cannot open them up; the kernel default is 500 ms on/off.
+        try:
+            self._write("delay_on", int(on_time * 1000))
+            self._write("delay_off", int(off_time * 1000))
+        except PermissionError:
+            pass
+
+    def close(self):
+        pass
+
+
 def setup_gpio_led():
     global status_led
     try:
+        if LED_SYSFS.exists():
+            status_led = KernelLed(LED_SYSFS)
+            return
         from gpiozero import LED
         status_led = LED(LED_PIN)
     except Exception as exc:
@@ -578,7 +617,10 @@ def cleanup():
     if shutdown_button is not None:
         actions.append(("GPIO button", shutdown_button.close))
     if status_led is not None:
-        actions.append(("status LED", status_led.off))
+        # Leave a kernel LED blinking when powering off.
+        if not (getattr(status_led, "keeps_state", False)
+                and shutdown_pending.is_set()):
+            actions.append(("status LED", status_led.off))
         actions.append(("status LED close", status_led.close))
     actions.append(("audio player", play))
     if deck is not None:

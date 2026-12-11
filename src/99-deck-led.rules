@@ -1,0 +1,1 @@
+SUBSYSTEM=="leds", KERNEL=="deck-status", ACTION=="add|change", RUN+="/bin/sh -c 'chgrp gpio /sys%p/brightness /sys%p/trigger; chmod g+w /sys%p/brightness /sys%p/trigger'"

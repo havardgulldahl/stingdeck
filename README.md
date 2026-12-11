@@ -70,6 +70,28 @@ Pi pin 13 (GPIO27) ──[ button ]── Pi pin 14 (GND)
 Set `USE_GPIO_SHUTDOWN = False` in `src/deck.py` to disable it; the on-deck
 shutdown key works either way.
 
+### LED that stays lit until the Pi halts (recommended)
+
+A pin held by `gpiozero` is released when the service stops, which happens
+early in shutdown, so the LED goes out before the green onboard LED. Let the
+kernel own the pin instead, and `deck.py` will use it automatically:
+
+1. Add to `/boot/config.txt` (`/boot/firmware/config.txt` on some images) and
+   reboot:
+
+   ```
+   dtoverlay=gpio-led,gpio=17,label=deck-status
+   ```
+
+2. Let the `gpio` group control it:
+
+   ```
+   sudo cp src/99-deck-led.rules /etc/udev/rules.d/
+   sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=leds
+   ```
+
+Without the overlay it falls back to gpiozero (LED goes out early on shutdown).
+
 ## Setup on the Pi
 
 1. DietPi ships Python 3.13. Install the GPIO libraries from apt
