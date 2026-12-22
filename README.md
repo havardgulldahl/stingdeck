@@ -1,7 +1,8 @@
 # Sting Deck
 
 A Raspberry Pi sound player (stings, timeout songs, full songs) driven by an
-Elgato Stream Deck, with an optional status LED.
+Elgato Stream Deck, with an optional status LED. Created as a compact solution
+to add sounds and music to a sporting event.
 
 - `src/deck.py` – the program that runs on the Pi (service `deck`).
 - `src/collect.py` – runs on your computer: validates and sorts WAV files by
@@ -158,8 +159,28 @@ Names on the Pi follow `<group>_<number>_<title>.wav`, e.g.
 
    Logs are then lost on reboot; `journalctl -u deck -b` still works until then.
 
-## Logs
+## Webapp deck
+
+Sometimes, you need to run the deck without the hardware. That's why we have a 
+light-weight deck running as a webapp on havardgulldahl.github.io/stingdeck.
+
+It is a standalone html/javascript web app, designed for ipads and laptops, 
+with a button array just like the hardware Elgato Stream Deck. The buttons work 
+the same (except the poweroff-button).
+
+The page is rebuilt on every git commit by Github Pages.
+
+The app loads the sounds on startup from a password protected zip file.
+
+Build the zip with `uv run src/collect.py` (it offers to at the end) or on its
+own with `uv run src/webzip.py`. It needs `ffmpeg` and `7z`, converts the deck
+WAVs in `output/` to 192 kbps mp3 and writes an AES-256 encrypted `sounds.zip`
+(not checked in). Set `DECK_ZIP_PASSWORD` to skip the password prompt. Upload
+it as an asset on a GitHub release:
 
 ```
-journalctl -u deck -f
+gh release upload <tag> sounds.zip --clobber
 ```
+
+The page downloads the latest release's `sounds.zip`. If the browser blocks
+that download, choose a local copy of the file on the password screen instead.

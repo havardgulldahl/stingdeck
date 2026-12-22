@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Sting deck</title>
+<style>
+  :root { --gap: 1.2vmin; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff;
+    font: 600 14px system-ui, sans-serif; overscroll-behavior: none;
+    user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+  #gate { position: fixed; inset: 0; display: flex; flex-direction: column;
+    gap: 12px; align-items: center; justify-content: center; text-align: center; padding: 20px; }
+  #gate input, #gate button { font: inherit; font-size: 18px; padding: 10px 14px;
+    border-radius: 8px; border: 1px solid #444; background: #222; color: #fff; }
+  #gate button { background: #006633; }
+  #status { min-height: 1.4em; color: #aaa; }
+  #status.error { color: #f66; }
+  #deck { display: none; height: 100%; padding: var(--gap); gap: var(--gap);
+    grid-template-columns: repeat(5, 1fr); grid-template-rows: repeat(3, 1fr); }
+  body.ready #gate { display: none; }
+  body.ready #deck { display: grid; }
+  .key { position: relative; border: 0; border-radius: 12px; color: #fff;
+    font: inherit; font-size: clamp(11px, 2.4vmin, 20px); padding: 6px; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 4px; text-align: center; overflow: hidden; overflow-wrap: anywhere; }
+  .key:active { filter: brightness(1.6); }
+  .key small { font-weight: 400; opacity: .75; font-size: .8em; }
+  .key.playing { outline: 4px solid #fff; }
+  .key.song { background: #006633; }
+  .key.timeout { background: #664400; }
+  .key.sting { background: #222; }
+  .key.stop { background: #4B0082; }
+  .key.mute { background: #39E75F; color: #000; }
+  .key.mute.muted { background: #FF0000; color: #fff; }
+  .key.blank { background: #000; cursor: default; }
+  .key.off { background: #111; color: #555; cursor: default; }
+</style>
+</head>
+<body>
+<form id="gate">
+  <h1>Sting deck</h1>
+  <input id="pw" type="password" placeholder="Password" autocomplete="current-password" required>
+  <input id="file" type="file" accept=".zip">
+  <button type="submit">Load sounds</button>
+  <div id="status"></div>
+</form>
+<main id="deck"></main>
+
+<script type="module">
+import { ZipReader, BlobReader, BlobWriter } from "https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.7.57/+esm";
+
+// Release asset with the encrypted mp3s made by src/collect.py. If the browser
+// refuses to fetch it (no CORS on release downloads), pick the file by hand.
+const ZIP_URL = "https://github.com/havardgulldahl/stingdeck/releases/latest/download/sounds.zip";
+const UNDO_WINDOW = 3;          // early STOP re-cues the interrupted track
+const COLS = 5, ROWS = 3;
+// Same layout as src/deck.py; the shutdown key (4) is not used in the webapp.
+const LEFT = { 0: "song1", 5: "song2", 10: "timeout" };
+const RIGHT = { 4: "off", 9: "stop", 14: "mute" };
+const FILE_RE = /^(?:.*\/)?([a-z]+\d*)_(\d+)_(.+)\.(?:wav|mp3|m4a|ogg|flac)$/i;
+
+const $ = id => document.getElementById(id);
+const status = (text, error = false) => {
+  $("status").textContent = text;
+  $("status").className = error ? "error" : "";
+};
+
+let ctx, gain, groups = {}, keys = [], current = null, last = null, muted = false;
+
+async function fetchZip() {
+  const picked = $("file").files[0];
+  if (picked) return picked;
+  status("Downloading sounds…");
+  try {
+    const response = await fetch(ZIP_URL);
+    if (!response.ok) throw new Error(`status ${response.status}`);
+    return await response.blob();
+  } catch (err) {
+    throw new Error(`Could not download sounds.zip (${err.message}). Choose the file above instead.`);
+  }
+}
+
+async function loadZip(password) {
+  const reader = new ZipReader(new BlobReader(await fetchZip()), { password });
+  const entries = (await reader.getEntries()).filter(e => !e.directory && FILE_RE.test(e.filename));
+  if (!entries.length) throw new Error("No sounds found in zip");
+
+  let done = 0;
+  for (const entry of entries) {
+    const [, group, number, title] = entry.filename.match(FILE_RE);
+    let blob;
+    try {
+      blob = await entry.getData(new BlobWriter());
+    } catch {
+      throw new Error("Wrong password");
+    }
+    const buffer = await ctx.decodeAudioData(await blob.arrayBuffer());
+    (groups[group.toLowerCase()] ??= []).push({
+      number: +number, buffer, duration: buffer.duration,
+      title: title.replace(/[-_]+/g, " "),
+    });
+    status(`Decoding sounds… ${++done}/${entries.length}`);
+  }
+  await reader.close();
+  for (const tracks of Object.values(groups)) tracks.sort((a, b) => a.number - b.number);
+}
+
+function buildLayout() {
+  const layout = [];
+  for (const [k, name] of Object.entries(LEFT))
+    layout[k] = { kind: name.replace(/\d+$/, ""), name, tracks: groups[name] ?? [], next: 0 };
+  for (const [k, kind] of Object.entries(RIGHT)) layout[k] = { kind };
+  const stings = Object.keys(groups).filter(n => /^sting\d+$/.test(n))
+    .sort((a, b) => +a.slice(5) - +b.slice(5));
+  for (let k = 0; k < COLS * ROWS && stings.length; k++)
+    if (!layout[k]) {
+      const name = stings.shift();
+      layout[k] = { kind: "sting", name, tracks: groups[name], next: 0 };
+    }
+  return layout;
+}
+
+const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+function render(i) {
+  const k = keys[i], el = k.el;
+  const playing = current && current.key === i;
+  el.classList.toggle("playing", !!playing);
+  if (k.kind === "stop") {
+    el.innerHTML = current
+      ? `■ STOP<small>${clock(Math.max(0, current.track.duration - (ctx.currentTime - current.start)))}</small>`
+      : "■ STOP";
+  } else if (k.kind === "mute") {
+    el.classList.toggle("muted", muted);
+    el.textContent = muted ? "MUTED" : "SOUND ON";
+  } else if (k.tracks) {
+    const t = k.tracks[k.next];
+    el.innerHTML = t
+      ? `${k.name.toUpperCase()}<span>${t.title}</span><small>${clock(t.duration)} · ${k.next + 1}/${k.tracks.length}</small>`
+      : `${k.name.toUpperCase()}<small>empty</small>`;
+  }
+}
+
+function stopCurrent() {
+  if (!current) return null;
+  const old = current;
+  current = null;
+  old.source.onended = null;
+  try { old.source.stop(); } catch {}
+  render(old.key);
+  render(STOP);
+  return old;
+}
+
+function play(i) {
+  const k = keys[i];
+  const track = k.tracks[k.next];
+  if (!track || muted) return;
+  stopCurrent();
+  const source = ctx.createBufferSource();
+  source.buffer = track.buffer;
+  source.connect(gain);
+  const entry = current = { key: i, track, source, index: k.next, start: ctx.currentTime };
+  source.onended = () => {
+    if (current === entry) { current = null; render(i); render(STOP); }
+  };
+  source.start();
+  last = entry;
+  k.next = (k.next + 1) % k.tracks.length;
+  render(i);
+  render(STOP);
+}
+
+function pressStop() {
+  const old = stopCurrent();
+  const recent = old ?? last;
+  if (recent && ctx.currentTime - recent.start <= UNDO_WINDOW) {
+    keys[recent.key].next = recent.index;
+    render(recent.key);
+  }
+}
+
+function toggleMute() {
+  muted = !muted;
+  gain.gain.value = muted ? 0 : 1;
+  if (muted) stopCurrent();
+  render(MUTE);
+}
+
+const STOP = +Object.keys(RIGHT).find(k => RIGHT[k] === "stop");
+const MUTE = +Object.keys(RIGHT).find(k => RIGHT[k] === "mute");
+
+function buildDeck() {
+  const layout = buildLayout();
+  const deck = $("deck");
+  for (let i = 0; i < COLS * ROWS; i++) {
+    const k = keys[i] = layout[i] ?? { kind: "blank" };
+    const el = k.el = document.createElement("button");
+    el.className = `key ${k.kind}`;
+    if (k.kind === "off") { el.textContent = "—"; el.disabled = true; }
+    el.addEventListener("pointerdown", e => {
+      e.preventDefault();
+      if (k.kind === "stop") pressStop();
+      else if (k.kind === "mute") toggleMute();
+      else if (k.tracks) play(i);
+    });
+    deck.append(el);
+    render(i);
+  }
+  setInterval(() => current && render(STOP), 200);
+}
+
+$("gate").addEventListener("submit", async e => {
+  e.preventDefault();
+  const button = e.submitter;
+  button.disabled = true;
+  // AudioContext must be created/resumed inside the user gesture (iOS).
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  gain = ctx.createGain();
+  gain.connect(ctx.destination);
+  try {
+    await loadZip($("pw").value);
+    buildDeck();
+    document.body.classList.add("ready");
+  } catch (err) {
+    groups = {};
+    status(err.message || String(err), true);
+    button.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

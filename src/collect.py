@@ -13,6 +13,8 @@ import wave
 from array import array
 from pathlib import Path
 
+import webzip
+
 # The only format accepted.
 SAMPLE_RATES = (44100, 48000)
 SAMPLE_BYTES = 2  # 16-bit
@@ -233,6 +235,22 @@ def offer_sync(output, target):
     else:
         print(f"{done} and deck restarted.")
 
+def offer_webzip(output, zip_path):
+    """Ask whether to build the password protected mp3 zip used by the webapp."""
+    if not sys.stdin.isatty():
+        return
+    if webzip.missing_tools():
+        print(f"\n{' and '.join(webzip.missing_tools())} not found, so the web zip "
+              "was not offered.")
+        return
+    print(f"\nThe webapp (docs/index.html) loads its sounds from {zip_path.name}, "
+          "an encrypted zip of mp3s.")
+    if input(f"Build {zip_path} now? [y/N] ").strip().lower() not in ("y", "yes"):
+        return
+    webzip.build(output, zip_path, webzip.ask_password())
+    print(f"Attach it to a GitHub release, e.g.\n  gh release upload <tag> {zip_path} --clobber")
+
+
 def slug(name):
     text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     text = re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-").lower()
@@ -258,6 +276,9 @@ def main():
                         help="keep the original loudness")
     parser.add_argument("--target-db", type=float, default=TARGET_RMS_DB,
                         help=f"target RMS loudness in dBFS (default {TARGET_RMS_DB})")
+    parser.add_argument("--web-zip", type=Path, default=pwd / "sounds.zip", metavar="FILE",
+                        help="where to write the password protected mp3 zip for the "
+                             "webapp (default sounds.zip)")
     args = parser.parse_args()
 
     source, output = args.source.resolve(), args.output.resolve()
@@ -357,6 +378,7 @@ def main():
         print(f"Only {used} of {sting_keys} sting keys are used.")
 
     offer_sync(output, args.pi)
+    offer_webzip(output, args.web_zip)
 
 
 if __name__ == "__main__":
