@@ -16,6 +16,8 @@
   #gate input, #gate button { font: inherit; font-size: 18px; padding: 10px 14px;
     border-radius: 8px; border: 1px solid #444; background: #222; color: #fff; }
   #gate button { background: #006633; }
+  #gate a { color: #7cf; }
+  #gate [hidden] { display: none; }
   #status { min-height: 1.4em; color: #aaa; }
   #status.error { color: #f66; }
   #deck { display: none; height: 100%; padding: var(--gap); gap: var(--gap);
@@ -43,7 +45,8 @@
 <form id="gate">
   <h1>Sting deck</h1>
   <input id="pw" type="password" placeholder="Password" autocomplete="current-password" required>
-  <input id="file" type="file" accept=".zip">
+  <a id=assetlink hidden>Autodownload failed, press here to get sounds.zip, and then add them yourself.</a>
+  <input id="file" type="file" accept=".zip" hidden>
   <button type="submit">Load sounds</button>
   <div id="status"></div>
 </form>
@@ -79,7 +82,9 @@ async function fetchZip() {
     if (!response.ok) throw new Error(`status ${response.status}`);
     return await response.blob();
   } catch (err) {
-    throw new Error(`Could not download sounds.zip (${err.message}). Choose the file above instead.`);
+    $("assetlink").href = ZIP_URL;
+    $("assetlink").hidden = $("file").hidden = false;
+    throw new Error(`Could not download sounds.zip (${err.message}). Download it with the link, then choose the file.`);
   }
 }
 
